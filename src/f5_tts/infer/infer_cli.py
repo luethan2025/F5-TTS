@@ -1,5 +1,7 @@
 import argparse
 import codecs
+import gc
+import json
 import os
 import re
 from datetime import datetime
@@ -65,7 +67,8 @@ parser.add_argument(
     "-p",
     "--ckpt_file",
     type=str,
-    help="The path to model checkpoint .pt, leave blank to use default",
+    nargs="+",
+    help="The path(s) to model checkpoint .pt, leave blank to use default for one speaker",
 )
 parser.add_argument(
     "-v",
@@ -77,13 +80,15 @@ parser.add_argument(
     "-r",
     "--ref_audio",
     type=str,
-    help="The reference audio file.",
+    nargs="+",
+    help="The reference audio file(s), in speaker order for a JSON generation file.",
 )
 parser.add_argument(
     "-s",
     "--ref_text",
     type=str,
-    help="The transcript/subtitle for the reference audio",
+    nargs="+",
+    help="The transcript(s) for the reference audio, in speaker order for a JSON generation file.",
 )
 parser.add_argument(
     "-f",
@@ -180,19 +185,33 @@ config = tomli.load(open(args.config, "rb"))
 # command-line interface parameters
 
 model = args.model or config.get("model", "F5TTS_v1_Base")
-ckpt_file = args.ckpt_file or config.get("ckpt_file", "")
+ckpt_files = args.ckpt_file or config.get("ckpt_file", "")
+if isinstance(ckpt_files, str):
+    ckpt_files = [ckpt_files] if ckpt_files else []
 vocab_file = args.vocab_file or config.get("vocab_file", "")
 
-ref_audio = args.ref_audio or config.get("ref_audio", "infer/examples/basic/basic_ref_en.wav")
-ref_text = (
+ref_audios = args.ref_audio or config.get("ref_audio", "infer/examples/basic/basic_ref_en.wav")
+if isinstance(ref_audios, str):
+    ref_audios = [ref_audios]
+ref_texts = (
     args.ref_text
     if args.ref_text is not None
     else config.get("ref_text", "Some call me nature, others call me mother nature.")
 )
+if isinstance(ref_texts, str):
+    ref_texts = [ref_texts]
 gen_file = args.gen_file or config.get("gen_file", "")
 
-dataset_name, ckpt_name = args.ckpt_file.removeprefix("F5-TTS/").split("/")[1:]
-ckpt_name = ckpt_name.removesuffix(".pt")
+if ckpt_files:
+    ckpt_parts = ckpt_files[0].removeprefix("F5-TTS/").split("/")
+    if len(ckpt_parts) >= 3:
+        dataset_name, ckpt_name = ckpt_parts[1:3]
+        ckpt_name = ckpt_name.removesuffix(".pt")
+    else:
+        ckpt_path = Path(ckpt_files[0])
+        dataset_name, ckpt_name = ckpt_path.parent.name or model, ckpt_path.stem
+else:
+    dataset_name, ckpt_name = model, "default"
 output_dir = args.output_dir or os.path.join("tests", dataset_name, ckpt_name)
 if args.output_file:
     output_file = args.output_file
@@ -222,9 +241,14 @@ fix_duration = args.fix_duration or config.get("fix_duration", fix_duration)
 device = args.device or config.get("device", device)
 
 
+def resolve_example_path(path):
+    if "infer/examples/" in path:
+        return str(files("f5_tts").joinpath(path))
+    return path
+
+
 # patches for pip pkg user
-if "infer/examples/" in ref_audio:
-    ref_audio = str(files("f5_tts").joinpath(f"{ref_audio}"))
+ref_audios = [resolve_example_path(path) for path in ref_audios]
 if "infer/examples/" in gen_file:
     gen_file = str(files("f5_tts").joinpath(f"{gen_file}"))
 if "voices" in config:
@@ -233,9 +257,6 @@ if "voices" in config:
         if "infer/examples/" in voice_ref_audio:
             config["voices"][voice]["ref_audio"] = str(files("f5_tts").joinpath(f"{voice_ref_audio}"))
 
-
-
-gen_text = codecs.open(gen_file, "r", "utf-8").read()
 
 
 # output path
@@ -284,18 +305,8 @@ elif model == "E2TTS_Base":
     repo_name = "E2-TTS"
     ckpt_step = 1200000
 
-if not ckpt_file:
-    ckpt_file = str(cached_path(f"hf://SWivid/{repo_name}/{model}/model_{ckpt_step}.{ckpt_type}"))
-elif ckpt_file.startswith("hf://"):
-    ckpt_file = str(cached_path(ckpt_file))
-
 if vocab_file.startswith("hf://"):
     vocab_file = str(cached_path(vocab_file))
-
-print(f"Using {model}...")
-ema_model = load_model(
-    model_cls, model_arc, ckpt_file, mel_spec_type=vocoder_name, vocab_file=vocab_file, device=device
-)
 
 
 # inference process
@@ -325,7 +336,52 @@ def crossfade_audio_segments(left, right, sample_rate, fade_duration):
     return np.concatenate([left[:-fade_samples, :], left_tail + right_head, right[fade_samples:, :]], axis=0)
 
 
-def join_audio_segments(audio_segments, output_path, fade_duration=cross_fade_duration):
+def pan_audio(wave, ear, stereo=False):
+    wave = np.asarray(wave, dtype=np.float32)
+    if ear is None and not stereo:
+        return wave
+    if ear not in (None, "left", "right"):
+        raise ValueError(f"Unsupported ear for hard panning: {ear}")
+    if wave.ndim != 1:
+        raise ValueError("Hard panning requires mono audio")
+
+    stereo_wave = np.zeros((len(wave), 2), dtype=wave.dtype)
+    if ear is None:
+        stereo_wave[:, 0] = wave
+        stereo_wave[:, 1] = wave
+    else:
+        stereo_wave[:, 0 if ear == "left" else 1] = wave
+    return stereo_wave
+
+
+def mix_audio_tracks(audio_tracks):
+    if not audio_tracks:
+        raise ValueError("Cannot mix an empty set of speaker audio tracks")
+
+    sample_rate = audio_tracks[0][1]
+    waves = []
+    max_length = 0
+    for wave, track_sample_rate in audio_tracks:
+        if track_sample_rate != sample_rate:
+            raise ValueError(
+                f"Sample rate mismatch while mixing speaker tracks: {track_sample_rate} != {sample_rate}"
+            )
+        wave = np.asarray(wave, dtype=np.float32)
+        if wave.ndim != 1:
+            raise ValueError("Mixing simultaneous speakers requires mono audio tracks")
+        waves.append(wave)
+        max_length = max(max_length, len(wave))
+
+    mixed_wave = np.zeros(max_length, dtype=np.float32)
+    active_tracks = np.zeros(max_length, dtype=np.int32)
+    for wave in waves:
+        mixed_wave[: len(wave)] += wave
+        active_tracks[: len(wave)] += 1
+    np.divide(mixed_wave, active_tracks, out=mixed_wave, where=active_tracks > 0)
+    return mixed_wave, sample_rate
+
+
+def join_audio_segments(audio_segments, output_path, fade_duration=cross_fade_duration, ear=None):
     if not audio_segments:
         return
 
@@ -340,57 +396,234 @@ def join_audio_segments(audio_segments, output_path, fade_duration=cross_fade_du
             final_wave, np.asarray(segment, dtype=np.float32), sample_rate, fade_duration
         )
 
+    if ear is not None:
+        final_wave = pan_audio(final_wave, ear)
+
     sf.write(str(output_path), final_wave, sample_rate)
     print(f"Joined audio written to {output_path}")
 
 
-def main():
-    main_voice = {"ref_audio": ref_audio, "ref_text": ref_text}
-    voices = {"main": main_voice}
-    for voice in voices:
-        print("Voice:", voice)
-        print("ref_audio ", voices[voice]["ref_audio"])
-        voices[voice]["ref_audio"], voices[voice]["ref_text"] = preprocess_ref_audio_text(
-            voices[voice]["ref_audio"], voices[voice]["ref_text"]
-        )
-        print("ref_audio_", voices[voice]["ref_audio"], "\n\n")
+def load_tts_model(checkpoint_file):
+    if not checkpoint_file:
+        checkpoint_file = str(cached_path(f"hf://SWivid/{repo_name}/{model}/model_{ckpt_step}.{ckpt_type}"))
+    elif checkpoint_file.startswith("hf://"):
+        checkpoint_file = str(cached_path(checkpoint_file))
 
-    if gen_file:
-        voice = "main"
+    print(f"Using {model} with checkpoint {checkpoint_file}...")
+    return load_model(
+        model_cls,
+        model_arc,
+        checkpoint_file,
+        mel_spec_type=vocoder_name,
+        vocab_file=vocab_file,
+        device=device,
+    )
+
+
+def generate_audio_segments(texts, ref_audio, ref_text, ema_model):
+    audio_segments = []
+    for text in tqdm(texts, total=len(texts), desc="Generating samples"):
+        audio_segment, final_sample_rate, _ = infer_process(
+            ref_audio,
+            ref_text,
+            text,
+            ema_model,
+            vocoder,
+            mel_spec_type=vocoder_name,
+            target_rms=target_rms,
+            cross_fade_duration=cross_fade_duration,
+            nfe_step=nfe_step,
+            cfg_strength=cfg_strength,
+            sway_sampling_coef=sway_sampling_coef,
+            speed=speed,
+            fix_duration=fix_duration,
+            device=device,
+        )
+        audio_segments.append((audio_segment, final_sample_rate))
+    return audio_segments
+
+
+def write_audio_segments(audio_segments, output_path, ear=None):
+    if audio_segments:
+        join_audio_segments(audio_segments, output_path, cross_fade_duration, ear=ear)
+        if remove_silence:
+            remove_silence_for_generated_wav(str(output_path))
+
+
+def speaker_output_file(base_output_file, speaker_id):
+    base_path = Path(base_output_file)
+    return base_path.with_name(f"{base_path.stem}_{speaker_id}{base_path.suffix}")
+
+
+def load_jsonl_utterances(gen_file):
+    utterances = []
+    with codecs.open(gen_file, "r", "utf-8") as f:
+        for line_number, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            try:
+                utterance = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSONL record on line {line_number} of {gen_file}: {error}") from error
+            if not isinstance(utterance, dict) or set(utterance) - {"text", "speakers", "ear"}:
+                raise ValueError(f"Invalid utterance fields on line {line_number} of {gen_file}")
+            text = utterance.get("text")
+            speaker_ids = utterance.get("speakers")
+            ear = utterance.get("ear")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(f"Utterance on line {line_number} of {gen_file} needs non-empty string text")
+            if not isinstance(speaker_ids, list) or not speaker_ids:
+                raise ValueError(f"Utterance on line {line_number} of {gen_file} needs a non-empty speakers list")
+            if any(
+                not isinstance(speaker_id, str)
+                or not speaker_id.isascii()
+                or not speaker_id.isdecimal()
+                or int(speaker_id) < 1
+                for speaker_id in speaker_ids
+            ):
+                raise ValueError(
+                    f"Utterance on line {line_number} of {gen_file} needs positive string speaker IDs"
+                )
+            if len(set(speaker_ids)) != len(speaker_ids):
+                raise ValueError(f"Utterance on line {line_number} of {gen_file} has duplicate speaker IDs")
+            if ear not in (None, "left", "right"):
+                raise ValueError(f"Utterance on line {line_number} of {gen_file} ear must be \"left\" or \"right\"")
+            utterances.append({"text": text, "speakers": speaker_ids, "ear": ear})
+    if not utterances:
+        raise ValueError(f"No non-empty utterance records found in generation file: {gen_file}")
+    return utterances
+
+
+def main():
+    if not gen_file:
+        load_tts_model(ckpt_files[0] if ckpt_files else "")
+        return
+
+    generation_format = Path(gen_file).suffix.lower()
+    if generation_format == ".jsonl":
+        utterances = load_jsonl_utterances(gen_file)
+        used_speaker_ids = sorted(
+            {speaker_id for utterance in utterances for speaker_id in utterance["speakers"]}, key=int
+        )
+        expected_speaker_ids = [str(index) for index in range(1, len(used_speaker_ids) + 1)]
+        if used_speaker_ids != expected_speaker_ids:
+            raise ValueError("JSONL speaker IDs must be consecutive, starting at \"1\"")
+
+        speaker_count = len(expected_speaker_ids)
+        speaker_checkpoints = ckpt_files or ([""] if speaker_count == 1 else [])
+        if len(speaker_checkpoints) != speaker_count:
+            raise ValueError(f"Expected {speaker_count} --ckpt_file values, got {len(speaker_checkpoints)}")
+        if len(ref_audios) != speaker_count:
+            raise ValueError(f"Expected {speaker_count} --ref_audio values, got {len(ref_audios)}")
+        if len(ref_texts) != speaker_count:
+            raise ValueError(f"Expected {speaker_count} --ref_text values, got {len(ref_texts)}")
+
+        tracks_by_utterance = [[] for _ in utterances]
+        for speaker_id in used_speaker_ids:
+            speaker_index = int(speaker_id) - 1
+            utterance_indices = [
+                index for index, utterance in enumerate(utterances) if speaker_id in utterance["speakers"]
+            ]
+            print(f"Speaker: {speaker_id}")
+            processed_ref_audio, processed_ref_text = preprocess_ref_audio_text(
+                ref_audios[speaker_index], ref_texts[speaker_index]
+            )
+            ema_model = load_tts_model(speaker_checkpoints[speaker_index])
+            for utterance_index in utterance_indices:
+                utterance = utterances[utterance_index]
+                audio_segment = generate_audio_segments(
+                    [utterance["text"]], processed_ref_audio, processed_ref_text, ema_model
+                )[0]
+                tracks_by_utterance[utterance_index].append(audio_segment)
+            del ema_model
+            gc.collect()
+
+        use_stereo_output = any(utterance["ear"] is not None for utterance in utterances)
+        audio_by_utterance = []
+        for tracks, utterance in zip(tracks_by_utterance, utterances):
+            audio, sample_rate = mix_audio_tracks(tracks)
+            if use_stereo_output:
+                audio = pan_audio(audio, utterance["ear"], stereo=True)
+            audio_by_utterance.append((audio, sample_rate))
         if not os.path.exists(output_dir):
             os.makedirs(output_dir)
-        lines = []
-        with codecs.open(gen_file, "r", "utf-8") as f:
-            lines = [line.strip() for line in f if line.strip()]
-        if not lines:
-            raise ValueError(f"No non-empty lines found in generation file: {gen_file}")
-
-        audio_segments = []
-        for gen_text_ in tqdm(lines, total=len(lines), desc="Generating samples"):
-            audio_segment, final_sample_rate, spectrogram = infer_process(
-                voices[voice]["ref_audio"],
-                voices[voice]["ref_text"],
-                gen_text_,
-                ema_model,
-                vocoder,
-                mel_spec_type=vocoder_name,
-                target_rms=target_rms,
-                cross_fade_duration=cross_fade_duration,
-                nfe_step=nfe_step,
-                cfg_strength=cfg_strength,
-                sway_sampling_coef=sway_sampling_coef,
-                speed=speed,
-                fix_duration=fix_duration,
-                device=device,
-            )
-            audio_segments.append((audio_segment, final_sample_rate))
-
-        if audio_segments:
-            final_output_path = Path(output_dir) / output_file
-            join_audio_segments(audio_segments, final_output_path, cross_fade_duration)
-            if remove_silence:
-                remove_silence_for_generated_wav(str(final_output_path))
+        write_audio_segments(audio_by_utterance, Path(output_dir) / output_file)
         return
+
+    is_multi_speaker = generation_format == ".json"
+    if is_multi_speaker:
+        with codecs.open(gen_file, "r", "utf-8") as f:
+            speaker_texts = json.load(f)
+        if not isinstance(speaker_texts, dict) or not speaker_texts:
+            raise ValueError(f"Expected a non-empty JSON object of speaker IDs to text or speaker settings: {gen_file}")
+        if any(not speaker_id.isdigit() or int(speaker_id) < 1 for speaker_id in speaker_texts):
+            raise ValueError("JSON speaker IDs must be positive integers encoded as strings")
+
+        speaker_ids = sorted(speaker_texts, key=int)
+        if speaker_ids != [str(index) for index in range(1, len(speaker_ids) + 1)]:
+            raise ValueError("JSON speaker IDs must be consecutive, starting at \"1\"")
+        speaker_count = len(speaker_ids)
+        speaker_checkpoints = ckpt_files or ([""] if speaker_count == 1 else [])
+        if len(speaker_checkpoints) != speaker_count:
+            raise ValueError(f"Expected {speaker_count} --ckpt_file values, got {len(speaker_checkpoints)}")
+        if len(ref_audios) != speaker_count:
+            raise ValueError(f"Expected {speaker_count} --ref_audio values, got {len(ref_audios)}")
+        if len(ref_texts) != speaker_count:
+            raise ValueError(f"Expected {speaker_count} --ref_text values, got {len(ref_texts)}")
+
+        speaker_generations = {}
+        speaker_ears = {}
+        for speaker_id in speaker_ids:
+            speaker = speaker_texts[speaker_id]
+            if isinstance(speaker, str):
+                text, ear = speaker, None
+            elif isinstance(speaker, dict):
+                if set(speaker) - {"text", "ear"}:
+                    raise ValueError(f"Speaker {speaker_id} has unsupported fields in {gen_file}")
+                text = speaker.get("text")
+                ear = speaker.get("ear")
+                if not isinstance(text, str):
+                    raise ValueError(f"Speaker {speaker_id} must have a string \"text\" field in {gen_file}")
+                if ear not in (None, "left", "right"):
+                    raise ValueError(f"Speaker {speaker_id} ear must be \"left\" or \"right\" in {gen_file}")
+            else:
+                raise ValueError(f"Speaker {speaker_id} must be text or a speaker settings object in {gen_file}")
+
+            texts = [line.strip() for line in text.splitlines() if line.strip()]
+            if not texts:
+                raise ValueError(f"No non-empty text found for speaker {speaker_id} in {gen_file}")
+            speaker_generations[speaker_id] = texts
+            speaker_ears[speaker_id] = ear
+
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+        for index, speaker_id in enumerate(speaker_ids):
+            print(f"Speaker: {speaker_id}")
+            processed_ref_audio, processed_ref_text = preprocess_ref_audio_text(ref_audios[index], ref_texts[index])
+            ema_model = load_tts_model(speaker_checkpoints[index])
+            audio_segments = generate_audio_segments(
+                speaker_generations[speaker_id], processed_ref_audio, processed_ref_text, ema_model
+            )
+            final_output_path = Path(output_dir) / speaker_output_file(output_file, speaker_id)
+            write_audio_segments(audio_segments, final_output_path, ear=speaker_ears[speaker_id])
+            del ema_model
+            gc.collect()
+        return
+
+    if len(ckpt_files) > 1 or len(ref_audios) > 1 or len(ref_texts) > 1:
+        raise ValueError("Multiple checkpoints and reference files require a JSON --gen_file")
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+
+    ref_audio, ref_text = preprocess_ref_audio_text(ref_audios[0], ref_texts[0])
+    ema_model = load_tts_model(ckpt_files[0] if ckpt_files else "")
+    with codecs.open(gen_file, "r", "utf-8") as f:
+        lines = [line.strip() for line in f if line.strip()]
+    if not lines:
+        raise ValueError(f"No non-empty lines found in generation file: {gen_file}")
+
+    audio_segments = generate_audio_segments(lines, ref_audio, ref_text, ema_model)
+    write_audio_segments(audio_segments, Path(output_dir) / output_file)
 
 
 if __name__ == "__main__":

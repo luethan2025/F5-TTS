@@ -84,6 +84,35 @@ f5-tts_infer-cli --ckpt_file ckpts/F5TTS_v1_Base/model_1250000.safetensors
 f5-tts_infer-cli --help
 ```
 
+For grouped multi-speaker generation, pass a `.json` `--gen_file` mapping consecutive speaker IDs to text. Checkpoints, reference audio, and reference text are provided in matching speaker order; all speakers use the same model config and vocabulary file:
+
+```json
+{
+  "1": { "text": "Text spoken by the first speaker.", "ear": "left" },
+  "2": { "text": "Text spoken by the second speaker.", "ear": "right" }
+}
+```
+
+```bash
+f5-tts_infer-cli \
+  --gen_file speakers.json \
+  --ckpt_file speaker_1.pt speaker_2.pt \
+  --ref_audio speaker_1.wav speaker_2.wav \
+  --ref_text "First speaker reference text." "Second speaker reference text."
+```
+
+Speaker IDs must start at `"1"` and be consecutive, and the number of checkpoints and reference pairs must match. Each value may be the existing plain text string, or an object with a required `text` and optional `ear` set to `"left"` or `"right"`. Hard-panned entries are saved as stereo WAVs with audio only in the selected channel; entries without `ear` keep the existing output behavior. Outputs are written separately as `<output_file_stem>_1.wav`, `<output_file_stem>_2.wav`, and so on. The CLI generates all text for one speaker before loading the next speaker's checkpoint.
+
+For an ordered conversation, use a `.jsonl` file with one utterance object per line. Each object requires `text` and a non-empty `speakers` list of string IDs; `ear` is optional:
+
+```jsonl
+{"text": "Hi there.", "speakers": ["1"], "ear": "left"}
+{"text": "Hello!", "speakers": ["1", "2"], "ear": "right"}
+{"text": "Are you ready?", "speakers": ["2"]}
+```
+
+Speaker IDs map to checkpoints and reference pairs in numeric order. Each listed speaker generates the utterance; when multiple speakers are listed, their audio tracks are mixed together, averaging overlapping samples. The CLI generates all turns for one speaker before loading the next checkpoint, then joins the mixed utterances in JSONL order into one output WAV. If any turn specifies an ear, that setting applies to the whole utterance mix; turns without an ear are centered in both channels.
+
 And a `.toml` file would help with more flexible usage.
 
 ```bash
