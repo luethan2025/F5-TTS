@@ -91,6 +91,12 @@ parser.add_argument(
     help="The transcript(s) for the reference audio, in speaker order for a JSON generation file.",
 )
 parser.add_argument(
+    "-t"
+    "--ref_file",
+    type=str,
+    help='JSONL file with one {"audio_file": ..., "text": ...} per line, in speaker order. Replaces --ref_audio and --ref_text.',
+)
+parser.add_argument(
     "-f",
     "--gen_file",
     type=str,
@@ -200,6 +206,15 @@ ref_texts = (
 )
 if isinstance(ref_texts, str):
     ref_texts = [ref_texts]
+if args.ref_file:
+    if args.ref_audio or args.ref_text is not None:
+        parser.error("--ref_file cannot be used with --ref_audio or --ref_text")
+    with codecs.open(args.ref_file, "r", "utf-8") as f:
+        refs = [json.loads(line) for line in f if line.strip()]
+    if not refs:
+        parser.error(f"No records found in --ref_file: {args.ref_file}")
+    ref_audios = [ref["audio_file"] for ref in refs]
+    ref_texts = [ref["text"] for ref in refs]
 gen_file = args.gen_file or config.get("gen_file", "")
 
 if ckpt_files:
